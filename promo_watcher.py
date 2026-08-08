@@ -48,6 +48,7 @@ REAL CODE FORMATS this was built against (do not "simplify" the regex):
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import os
@@ -79,6 +80,8 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+# Reddit requires a descriptive UA and rate-limits generic ones harder.
+REDDIT_UA = "windows:higgsfield-promo-watcher:v1.0 (by /u/wancea23)"
 
 # Two alternatives, deliberately:
 #   1. a core token followed by at least one _ or - group  (100_CREDITS_ZLKIG4DX)
@@ -217,13 +220,18 @@ def source_nitter(instances, account):
     return [], last_err
 
 
-def source_rss(name, url, code_only=True):
-    """Generic RSS source. Used for Higgsfield's own blog feed.
+def source_rss(name, url, code_only=True, require_terms=None):
+    """Generic RSS source, used for first-party and third-party feeds.
 
-    `code_only=True` means: still scan every new post for codes, but never fire
-    the tier-2 "possible promo" alert. The blog publishes 2-3 tutorials a day and
-    words like "credits"/"free" are all over them, so keyword alerts here would be
-    pure noise - while a real code in a post body still gets through.
+    `code_only=True`  - scan new posts for codes but never fire the tier-2
+                        "possible promo" alert. Right for Higgsfield's blog: it
+                        publishes 2-3 tutorials a day stuffed with the words
+                        "credits" and "free", so keyword alerts would be noise,
+                        while a real code in a body still gets through.
+    `require_terms`   - drop any item not containing one of these. This is what
+                        makes a general firehose usable: the OneHack giveaway
+                        category is 25 unrelated freebies, of which we only care
+                        about the ones naming Higgsfield.
     """
     try:
         root = ET.fromstring(fetch(url))
@@ -234,10 +242,13 @@ def source_rss(name, url, code_only=True):
         title = strip_html(it.findtext("title") or "")
         desc = strip_html(it.findtext("description") or "")
         link = (it.findtext("link") or "").strip()
+        text = (title + " - " + desc).strip(" -")
+        if require_terms and not any(t.lower() in text.lower() for t in require_terms):
+            continue
         items.append({
             "key": f"rss:{name}:{(it.findtext('guid') or link or title)[:300]}",
             "source": name,
-            "text": (title + " - " + desc).strip(" -"),
+            "text": text,
             "url": link,
             "ts": (it.findtext("pubDate") or "").strip(),
             "official": True,
@@ -246,12 +257,69 @@ def source_rss(name, url, code_only=True):
     return items, None
 
 
-def source_reddit_search(query):
-    url = ("https://www.reddit.com/search.json?q="
-           + urllib.parse.quote(query)
-           + "&sort=new&t=week&limit=50")
+_REDDIT_TOKEN = {"value": None, "expires": 0}
+
+
+def reddit_token(cfg):
+    """App-only OAuth token, cached until ~1 min before expiry.
+
+    WHY THIS EXISTS: plain www.reddit.com/search.json returns 403 to datacenter
+    IPs (confirmed from two of them), and Render is a datacenter IP. OAuth is the
+    supported way in and lifts the block entirely - free, 100 req/min.
+
+    Register at reddit.com/prefs/apps -> "script" (or "installed app"), then set
+    PROMO_REDDIT_ID / PROMO_REDDIT_SECRET. An installed app has no secret; leave
+    it empty and the installed_client grant is used instead.
+    """
+    now = time.time()
+    if _REDDIT_TOKEN["value"] and now < _REDDIT_TOKEN["expires"]:
+        return _REDDIT_TOKEN["value"]
+
+    cid = os.environ.get("PROMO_REDDIT_ID") or cfg.get("reddit_client_id") or ""
+    secret = os.environ.get("PROMO_REDDIT_SECRET") or cfg.get("reddit_client_secret") or ""
+    if not cid:
+        return None
+
+    if secret:
+        body = {"grant_type": "client_credentials"}
+    else:
+        body = {"grant_type": "https://oauth.reddit.com/grants/installed_client",
+                "device_id": "DO_NOT_TRACK_THIS_DEVICE"}
+
+    basic = base64.b64encode(f"{cid}:{secret}".encode()).decode()
+    req = urllib.request.Request(
+        "https://www.reddit.com/api/v1/access_token",
+        data=urllib.parse.urlencode(body).encode(),
+        headers={"Authorization": f"Basic {basic}",
+                 "User-Agent": REDDIT_UA,
+                 "Content-Type": "application/x-www-form-urlencoded"},
+    )
     try:
-        data = json.loads(fetch(url))
+        data = json.loads(urllib.request.urlopen(req, timeout=25).read())
+    except Exception as exc:                    # noqa: BLE001
+        print(f"  ! reddit auth failed: {type(exc).__name__}: {exc}")
+        return None
+    tok = data.get("access_token")
+    if tok:
+        _REDDIT_TOKEN["value"] = tok
+        _REDDIT_TOKEN["expires"] = now + int(data.get("expires_in", 3600)) - 60
+    return tok
+
+
+def source_reddit_search(query, cfg):
+    token = reddit_token(cfg)
+    qs = urllib.parse.quote(query)
+    if token:
+        url = f"https://oauth.reddit.com/search?q={qs}&sort=new&t=week&limit=50"
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"bearer {token}", "User-Agent": REDDIT_UA})
+    else:
+        # No credentials: fall back to the public endpoint. Works from a home IP,
+        # 403s from a datacenter.
+        url = f"https://www.reddit.com/search.json?q={qs}&sort=new&t=week&limit=50"
+        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+    try:
+        data = json.loads(urllib.request.urlopen(req, timeout=25).read())
     except Exception as exc:                    # noqa: BLE001
         return [], f"{type(exc).__name__}: {exc}"
     items = []
@@ -409,7 +477,8 @@ def collect(cfg):
 
     for feed in cfg.get("rss_feeds", []):
         got, err = source_rss(feed.get("name", "rss"), feed["url"],
-                              feed.get("code_only", True))
+                              feed.get("code_only", True),
+                              feed.get("require_terms"))
         if err and not got:
             errors.append(f"{feed.get('name','rss')}: {err}")
         else:
@@ -418,7 +487,7 @@ def collect(cfg):
 
     if cfg.get("enable_reddit", True):
         for query in cfg.get("reddit_queries", []):
-            got, err = source_reddit_search(query)
+            got, err = source_reddit_search(query, cfg)
             if err and not got:
                 errors.append(f"reddit '{query}': {err}")
             else:

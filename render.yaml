@@ -16,12 +16,18 @@ services:
       - key: PROMO_POLL_SECONDS
         value: "180"
 
-      # Reddit's search.json 403s datacenter IPs (confirmed 2026-08-08), and
-      # Render is a datacenter IP. Off by default so the log isn't 50% errors
-      # and the dead-source alarm stays meaningful. Flip to 1 only if a test
-      # from the deployed service actually gets a 200.
+      # Reddit's public search.json 403s datacenter IPs (confirmed 2026-08-08)
+      # and Render is one. OAuth lifts that block: register a "script" app at
+      # reddit.com/prefs/apps and set the two vars below. With them set, leave
+      # this at 1. WITHOUT them, Reddit will 403 every pass (harmless - the other
+      # sources keep the service healthy - but it clutters the log), so set this
+      # to 0 until the credentials exist.
       - key: PROMO_ENABLE_REDDIT
-        value: "0"
+        value: "1"
+      - key: PROMO_REDDIT_ID
+        sync: false
+      - key: PROMO_REDDIT_SECRET
+        sync: false
 
       # Comma-separated. nitter.net was the ONLY live mirror on 2026-08-08 -
       # add more here as they appear; no redeploy of code needed.

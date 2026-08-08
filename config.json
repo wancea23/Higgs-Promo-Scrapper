@@ -21,15 +21,24 @@
     "higgsfield"
   ],
 
-  "_rss": "First-party sources. code_only=true means codes still fire, but the tier-2 keyword alert is suppressed - the blog posts 2-3 tutorials a day full of the words 'credits' and 'free'. This is also the redundancy if nitter.net ever dies.",
+  "_rss": "code_only=true -> codes still fire, tier-2 keyword alerts suppressed (the blog posts 2-3 tutorials/day full of 'credits' and 'free'). require_terms -> drop items that don't name Higgsfield, which is what makes a general giveaway firehose usable.",
   "rss_feeds": [
     {
       "name": "higgsfield-blog",
       "url": "https://higgsfield.ai/blog/rss.xml",
       "code_only": true
+    },
+    {
+      "name": "onehack-giveaways",
+      "url": "https://onehack.st/c/free-give-away/6.rss",
+      "code_only": false,
+      "require_terms": ["higgsfield"]
     }
   ],
 
+  "_reddit": "Optional OAuth - lifts the datacenter 403 (free, 100 req/min). Register a 'script' app at reddit.com/prefs/apps, then set PROMO_REDDIT_ID / PROMO_REDDIT_SECRET as env vars. Never put them in this file; it is committed.",
+  "reddit_client_id": "",
+  "reddit_client_secret": "",
   "enable_reddit": true,
   "reddit_queries": [
     "higgsfield promo code",
