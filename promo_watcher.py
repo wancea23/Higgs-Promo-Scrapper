@@ -462,12 +462,33 @@ def watch_alert(item) -> str:
 # --------------------------------------------------------------------------- #
 #  one pass
 # --------------------------------------------------------------------------- #
+_LAST_POLL = {}
+
+
+def _due(key, interval):
+    """Per-source rate limiting.
+
+    The X accounts are the only source that needs to be fast: codes are capped by
+    CLAIM COUNT ("first 1,000"), so latency after the post is what decides whether
+    you get anything. The blog publishes 2-3 times a day and the forums even less,
+    so polling those on the same short interval would just be load - and nitter.net
+    is a single free volunteer mirror that we do not want to get throttled by.
+    """
+    now = time.time()
+    if now - _LAST_POLL.get(key, 0) < interval:
+        return False
+    _LAST_POLL[key] = now
+    return True
+
+
 def collect(cfg):
-    """Gather items from every configured source. Returns (items, errors, ok_count)."""
-    items, errors, ok = [], [], 0
+    """Gather items from due sources. Returns (items, errors, ok, attempted)."""
+    items, errors, ok, attempted = [], [], 0, 0
     instances = cfg.get("nitter_instances") or ["https://nitter.net"]
+    slow = int(cfg.get("slow_source_seconds", 900))
 
     for account in cfg.get("x_accounts", []):
+        attempted += 1
         got, err = source_nitter(instances, account)
         if err and not got:
             errors.append(f"X/@{account}: {err}")
@@ -476,17 +497,23 @@ def collect(cfg):
             items.extend(got)
 
     for feed in cfg.get("rss_feeds", []):
-        got, err = source_rss(feed.get("name", "rss"), feed["url"],
-                              feed.get("code_only", True),
+        name = feed.get("name", "rss")
+        if not _due(f"rss:{name}", int(feed.get("interval_seconds", slow))):
+            continue
+        attempted += 1
+        got, err = source_rss(name, feed["url"], feed.get("code_only", True),
                               feed.get("require_terms"))
         if err and not got:
-            errors.append(f"{feed.get('name','rss')}: {err}")
+            errors.append(f"{name}: {err}")
         else:
             ok += 1
             items.extend(got)
 
     if cfg.get("enable_reddit", True):
         for query in cfg.get("reddit_queries", []):
+            if not _due(f"reddit:{query}", slow):
+                continue
+            attempted += 1
             got, err = source_reddit_search(query, cfg)
             if err and not got:
                 errors.append(f"reddit '{query}': {err}")
@@ -495,7 +522,7 @@ def collect(cfg):
                 items.extend(got)
             time.sleep(2)                       # be polite
 
-    return items, errors, ok
+    return items, errors, ok, attempted
 
 
 def run_once(cfg, db, backfill=False, verbose=True):
@@ -503,14 +530,17 @@ def run_once(cfg, db, backfill=False, verbose=True):
     keywords = cfg.get("keywords", [])
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    items, errors, ok_sources = collect(cfg)
+    items, errors, ok_sources, attempted = collect(cfg)
     if verbose:
-        print(f"[{now}] sources ok={ok_sources} failed={len(errors)} items={len(items)}")
+        print(f"[{now}] sources ok={ok_sources}/{attempted} "
+              f"failed={len(errors)} items={len(items)}")
         for e in errors:
             print(f"  ! {e}")
 
     # ---- source health: never fail silently -------------------------------- #
-    if ok_sources == 0:
+    # `attempted > 0` matters: with per-source intervals, a tick where every slow
+    # feed is skipped must not read as "all sources down".
+    if ok_sources == 0 and attempted > 0:
         streak = int(health_get(db, "down_streak", "0")) + 1
         health_set(db, "down_streak", streak)
         limit = int(cfg.get("alert_on_sources_down", 3))

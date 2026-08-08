@@ -6,9 +6,12 @@
     "chat_id": ""
   },
 
-  "_poll": "Codes are capped ('only first 1,000'), so latency is the whole point. 180s is a good balance against nitter.net rate-limiting; do not go below 60.",
-  "poll_seconds": 180,
-  "jitter_seconds": 30,
+  "_poll": "This is the X-account interval - codes are capped ('only first 1,000'), so latency after the post decides whether you get anything. 90s halves the old 180s expected latency. Do not go below 60: nitter.net is one free volunteer mirror and throttling it would kill the primary source.",
+  "poll_seconds": 90,
+  "jitter_seconds": 20,
+
+  "_slow": "Everything that is not an X account polls on this interval instead. The blog posts 2-3 times a day and the forums less, so hitting them every 90s would be pure load.",
+  "slow_source_seconds": 900,
 
   "_nitter": "nitter.net is the ONLY instance verified alive 2026-08-08. Add more here as they appear; they are tried in order and the first XML-valid one wins.",
   "nitter_instances": [
@@ -33,6 +36,12 @@
       "url": "https://onehack.st/c/free-give-away/6.rss",
       "code_only": false,
       "require_terms": ["higgsfield"]
+    },
+    {
+      "_note": "Targeted search feed, so it is zero-noise by construction. Verified 2026-08-08: returns 0 results for higgsfield today - SlickDeals is a physical-goods site and this may never fire. Kept only because it costs one request per 15 min.",
+      "name": "slickdeals-search",
+      "url": "https://slickdeals.net/newsearch.php?q=higgsfield&searcharea=deals&searchin=first&rss=1",
+      "code_only": false
     }
   ],
 

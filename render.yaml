@@ -12,9 +12,13 @@ services:
       - key: PROMO_TG_CHAT
         sync: false
 
-      # Codes are capped ("only first 1,000"), so latency is the point.
+      # X-account interval. Codes are capped by CLAIM COUNT ("only first 1,000"),
+      # so latency after the post is what decides whether you get anything.
+      # Everything that is not an X account uses slow_source_seconds (900) in
+      # config.json instead, so lowering this does not hammer the other feeds.
+      # Do not go below 60 - nitter.net is one free volunteer mirror.
       - key: PROMO_POLL_SECONDS
-        value: "180"
+        value: "90"
 
       # Reddit's public search.json 403s datacenter IPs (confirmed 2026-08-08)
       # and Render is one. OAuth lifts that block: register a "script" app at
