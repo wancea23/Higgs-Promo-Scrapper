@@ -60,6 +60,38 @@ def _worker():
     pw.poll_forever(cfg, db, verbose=True)
 
 
+def _self_ping():
+    """Keep the free instance awake by generating inbound traffic on itself.
+
+    Render spins a free web service down after ~15 min without INBOUND requests.
+    A request to our own public URL goes out through Render's edge and comes back
+    in, which counts. Same trick ASP Exam Checker uses.
+
+    🔴 IMPORTANT LIMIT: this PREVENTS sleeping, it cannot CURE it. Once the
+    instance is actually stopped this thread is stopped too, so nothing pings and
+    nothing wakes it. Only an external pinger (UptimeRobot) can recover from
+    that, which is why ASP runs both. Keep the external one as the backstop.
+
+    ⚠️ Staying awake 24/7 costs ~744 of the 750 free instance-hours per WORKSPACE
+    per month. That is fine here only because this service has a workspace to
+    itself - do not add another free service beside it.
+    """
+    base = os.environ.get("RENDER_EXTERNAL_URL")
+    if not base:
+        print("no RENDER_EXTERNAL_URL - self-ping disabled (fine locally)")
+        return
+    url = base.rstrip("/") + "/health"
+    interval = int(os.environ.get("PROMO_SELFPING_SECONDS", "600"))
+    print(f"self-ping every {interval}s -> {url}")
+    while True:
+        time.sleep(interval)
+        try:
+            import urllib.request
+            urllib.request.urlopen(url, timeout=30).read()
+        except Exception as exc:                # noqa: BLE001 - never kill the thread
+            print(f"  ! self-ping failed: {type(exc).__name__}: {exc}")
+
+
 def _snapshot() -> dict:
     """Read-only status. Own connection, see note in _worker."""
     db = pw.db_init()
@@ -178,6 +210,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     threading.Thread(target=_worker, daemon=True).start()
+    threading.Thread(target=_self_ping, daemon=True).start()
     port = int(os.environ.get("PORT", "8770"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"promo-watcher web on 0.0.0.0:{port}  (ping /health to stay awake)")
