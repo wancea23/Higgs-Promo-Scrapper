@@ -217,6 +217,35 @@ def source_nitter(instances, account):
     return [], last_err
 
 
+def source_rss(name, url, code_only=True):
+    """Generic RSS source. Used for Higgsfield's own blog feed.
+
+    `code_only=True` means: still scan every new post for codes, but never fire
+    the tier-2 "possible promo" alert. The blog publishes 2-3 tutorials a day and
+    words like "credits"/"free" are all over them, so keyword alerts here would be
+    pure noise - while a real code in a post body still gets through.
+    """
+    try:
+        root = ET.fromstring(fetch(url))
+    except Exception as exc:                    # noqa: BLE001
+        return [], f"{type(exc).__name__}: {exc}"
+    items = []
+    for it in root.findall(".//item"):
+        title = strip_html(it.findtext("title") or "")
+        desc = strip_html(it.findtext("description") or "")
+        link = (it.findtext("link") or "").strip()
+        items.append({
+            "key": f"rss:{name}:{(it.findtext('guid') or link or title)[:300]}",
+            "source": name,
+            "text": (title + " - " + desc).strip(" -"),
+            "url": link,
+            "ts": (it.findtext("pubDate") or "").strip(),
+            "official": True,
+            "code_only": code_only,
+        })
+    return items, None
+
+
 def source_reddit_search(query):
     url = ("https://www.reddit.com/search.json?q="
            + urllib.parse.quote(query)
@@ -256,14 +285,17 @@ def extract_codes(text: str, stoplist_lc: set) -> list:
         parts = [p for p in re.split(r"[_-]", code) if p]
         if parts and all(p.lower() in stoplist_lc for p in parts):
             continue
-        # Reject hyphenated ENGLISH compounds: "30-second", "AI-native",
-        # "95-minute". These slipped through the first live run. Every real code
-        # part carries an uppercase letter or a digit - the random suffixes are
-        # mixed-case (HeCI1, 8DOki, xWVAZ) - so an all-lowercase part means the
-        # token is a word, not a code.
-        # If a code ever DOES ship an all-lowercase suffix we still catch the
-        # post itself: it will say "promo"/"credits" and fire the tier-2 alert.
-        if any(p.isalpha() and p.islower() for p in parts):
+        # Reject hyphenated ENGLISH compounds. Two live runs produced two waves:
+        #   all-lowercase parts  -> "30-second", "AI-native", "95-minute"
+        #   Title-Case parts     -> "30-Day", "AI-Tools", "26-Shot"
+        # So the rule is casing-agnostic: a part that is a letter followed only by
+        # lowercase letters is a WORD, not a code fragment. Every real code part
+        # survives this because none of them look like a word - they either start
+        # with a digit (100, 150CREDS, 8DOki) or carry interior capitals
+        # (HeCI1, xWVAZ, ZLKIG4DX, CREDITS, SORASTREAM).
+        # If a code ever does ship a word-shaped suffix, the post itself still
+        # reaches you: it will say "promo"/"credits" and fire the tier-2 alert.
+        if any(re.fullmatch(r"[A-Za-z][a-z]+", p) for p in parts):
             continue
 
         has_sep = ("_" in code) or ("-" in code)
@@ -375,6 +407,15 @@ def collect(cfg):
             ok += 1
             items.extend(got)
 
+    for feed in cfg.get("rss_feeds", []):
+        got, err = source_rss(feed.get("name", "rss"), feed["url"],
+                              feed.get("code_only", True))
+        if err and not got:
+            errors.append(f"{feed.get('name','rss')}: {err}")
+        else:
+            ok += 1
+            items.extend(got)
+
     if cfg.get("enable_reddit", True):
         for query in cfg.get("reddit_queries", []):
             got, err = source_reddit_search(query)
@@ -450,7 +491,8 @@ def run_once(cfg, db, backfill=False, verbose=True):
                 send_telegram(cfg, code_alert(code, conf, credits, cap, item))
 
         # keyword hit but nothing code-shaped -> low-priority heads-up
-        if not codes and kw and not backfill and cfg.get("alert_keyword_only", True):
+        if (not codes and kw and not backfill and not item.get("code_only")
+                and cfg.get("alert_keyword_only", True)):
             if verbose:
                 print(f"  ~ watch: {text[:90]}")
             send_telegram(cfg, watch_alert(item))
