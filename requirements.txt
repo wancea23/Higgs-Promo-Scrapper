@@ -1,0 +1,3 @@
+# No third-party dependencies - stdlib only (urllib, sqlite3, xml.etree,
+# http.server). This file exists so Render's Python runtime has a build step
+# and so the deploy doesn't silently pull anything it doesn't need.

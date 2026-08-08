@@ -1,0 +1,60 @@
+{
+  "_comment": "Edit telegram.*, then: python promo_watcher.py --test-telegram && python promo_watcher.py --backfill && python promo_watcher.py --loop",
+
+  "telegram": {
+    "bot_token": "",
+    "chat_id": ""
+  },
+
+  "_poll": "Codes are capped ('only first 1,000'), so latency is the whole point. 180s is a good balance against nitter.net rate-limiting; do not go below 60.",
+  "poll_seconds": 180,
+  "jitter_seconds": 30,
+
+  "_nitter": "nitter.net is the ONLY instance verified alive 2026-08-08. Add more here as they appear; they are tried in order and the first XML-valid one wins.",
+  "nitter_instances": [
+    "https://nitter.net"
+  ],
+
+  "_accounts": "Both official accounts. @higgsfield_ai and @higgsfield are separate and BOTH post drops.",
+  "x_accounts": [
+    "higgsfield_ai",
+    "higgsfield"
+  ],
+
+  "enable_reddit": true,
+  "reddit_queries": [
+    "higgsfield promo code",
+    "higgsfield free credits"
+  ],
+
+  "alert_keyword_only": true,
+  "alert_on_sources_down": 3,
+
+  "keywords": [
+    "promo",
+    "promo code",
+    "promocode",
+    "coupon",
+    "redeem",
+    "credits",
+    "free credits",
+    "giveaway",
+    "first 1,000",
+    "first 1000",
+    "code for",
+    "drop",
+    "claim"
+  ],
+
+  "stoplist": [
+    "ai", "powered", "pov", "vfx", "cgi", "hd", "4k", "8k", "1080p", "720p",
+    "fps", "new", "live", "now", "free", "only", "the", "and", "for", "with",
+    "your", "all", "get", "top", "best", "zero", "days", "day", "min", "max",
+    "pro", "plus", "ultra", "unlimited", "realistic", "everything", "production",
+    "animation", "character", "continuity", "competition", "submission",
+    "honorable", "audience", "festival", "global", "higgsfield", "seedance",
+    "sora", "veo", "kling", "minimax", "wan", "nano", "banana", "gpt", "usd",
+    "eur", "rt", "dm", "url", "http", "https", "www", "com", "ltd", "inc",
+    "blender", "cinema", "studio", "jury", "prize", "winners", "deadline"
+  ]
+}

@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: promo-watcher
+    runtime: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python web.py"
+    envVars:
+      # Telegram - set both in the Render dashboard, never commit them.
+      - key: PROMO_TG_TOKEN
+        sync: false
+      - key: PROMO_TG_CHAT
+        sync: false
+
+      # Codes are capped ("only first 1,000"), so latency is the point.
+      - key: PROMO_POLL_SECONDS
+        value: "180"
+
+      # Reddit's search.json 403s datacenter IPs (confirmed 2026-08-08), and
+      # Render is a datacenter IP. Off by default so the log isn't 50% errors
+      # and the dead-source alarm stays meaningful. Flip to 1 only if a test
+      # from the deployed service actually gets a 200.
+      - key: PROMO_ENABLE_REDDIT
+        value: "0"
+
+      # Comma-separated. nitter.net was the ONLY live mirror on 2026-08-08 -
+      # add more here as they appear; no redeploy of code needed.
+      - key: PROMO_NITTER_INSTANCES
+        value: "https://nitter.net"

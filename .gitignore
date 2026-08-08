@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+
+# runtime state - ephemeral on Render anyway, and pushing it would mark the
+# current feed as "already seen" on a fresh clone
+promo_seen.db
+
+# NEVER commit the bot token. It lives in Render's dashboard env vars, and
+# locally in run_local.cmd (below), which is deliberately ignored.
+run_local.cmd
+run_local.sh
+*.local.json
+.env
