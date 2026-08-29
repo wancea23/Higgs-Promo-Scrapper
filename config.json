@@ -6,17 +6,20 @@
     "chat_id": ""
   },
 
-  "_poll": "This is the X-account interval - codes are capped ('only first 1,000'), so latency after the post decides whether you get anything. 90s halves the old 180s expected latency. Do not go below 60: nitter.net is one free volunteer mirror and throttling it would kill the primary source.",
+  "_poll": "This is the X-account interval - codes are capped ('only first 1,000'), so latency after the post decides whether you get anything. Do not go below 60: X's syndication responses are cached 60s, so faster polling returns the same bytes while burning the 30-per-15min budget.",
   "poll_seconds": 90,
   "jitter_seconds": 20,
 
   "_slow": "Everything that is not an X account polls on this interval instead. The blog posts 2-3 times a day and the forums less, so hitting them every 90s would be pure load.",
   "slow_source_seconds": 900,
 
-  "_nitter": "nitter.net is the ONLY instance verified alive 2026-08-08. Add more here as they appear; they are tried in order and the first XML-valid one wins.",
-  "nitter_instances": [
-    "https://nitter.net"
-  ],
+  "_x_source": "X is now read from X's OWN embed backend (syndication.twitter.com/srv/timeline-profile), no API key and no login. Budget is x-rate-limit-limit: 30 per ~15 min and responses carry Cache-Control: max-age=60, so 2 accounts at 90s = 20 req/15min fits and polling faster buys nothing.",
+
+  "_x_max_age_days": "That endpoint returns the true newest tweet PLUS a bag of old popular ones that reshuffles, so a 2025 tweet can resurface as unseen. Items older than this are recorded but never alert. Do not raise it much: the codes are capped drops, a 4-day-old one is already spent.",
+  "x_max_age_days": 3,
+
+  "_nitter": "DEAD, deliberately empty. On 2026-08-24 X Corp sent cease-and-desist letters demanding permanent takedown of Nitter's instances AND its repo; nitter.net answers 410 for every feed and status.d420.de/api/v1/instances now returns {\"hosts\":[]} - zero live instances anywhere. Kept only so a future mirror can be dropped in without a code change; entries here are tried AFTER syndication.",
+  "nitter_instances": [],
 
   "_accounts": "Both official accounts. @higgsfield_ai and @higgsfield are separate and BOTH post drops.",
   "x_accounts": [
@@ -73,6 +76,7 @@
     "claim"
   ],
 
+  "_stoplist_2026_08_29": "generational/next/level/razor/sharp/limited/720 were added after the FIRST real run of the new X source produced GENERATIONAL, NEXT-LEVEL, RAZOR-SHARP, WAN-LIMITED and 720-1080p - all ALL-CAPS marketing prose. The word-shape guard in extract_codes deliberately does not catch those: it rejects lowercase and Title-Case parts only, because real code parts like CREDITS and SORASTREAM are themselves all-caps. Real codes still survive, since a token dies only if EVERY separator-joined part is stoplisted, and real codes always carry a digit or random part (100_CREDITS_ZLKIG4DX, HIGGSFIELDSORAADS-150).",
   "stoplist": [
     "ai", "powered", "pov", "vfx", "cgi", "hd", "4k", "8k", "1080p", "720p",
     "fps", "new", "live", "now", "free", "only", "the", "and", "for", "with",
@@ -82,6 +86,8 @@
     "honorable", "audience", "festival", "global", "higgsfield", "seedance",
     "sora", "veo", "kling", "minimax", "wan", "nano", "banana", "gpt", "usd",
     "eur", "rt", "dm", "url", "http", "https", "www", "com", "ltd", "inc",
-    "blender", "cinema", "studio", "jury", "prize", "winners", "deadline"
+    "blender", "cinema", "studio", "jury", "prize", "winners", "deadline",
+
+    "generational", "next", "level", "razor", "sharp", "limited", "720"
   ]
 }

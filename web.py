@@ -105,6 +105,13 @@ def _snapshot() -> dict:
         "last_error": _STATE["last_error"],
         "last_source_ok": pw.health_get(db, "last_ok", "never"),
         "sources_down_streak": int(pw.health_get(db, "down_streak", "0")),
+        # Tracked separately from the total: the slow feeds alone keep
+        # sources_down_streak at 0, so a dead X tier used to be invisible here.
+        "x_down_streak": int(pw.health_get(db, "x_down_streak", "0")),
+        # x-rate-limit-remaining per account, budget is 30 per ~15 min. A 0 here
+        # means "budget spent", which is NOT the same as "source down".
+        "x_rate_budget": dict(pw._X_BUDGET),
+        "x_cooldown_seconds": max(0, int(pw._X_COOLDOWN["until"] - time.time())),
         "items_seen": pw.seen_count(db),
         "codes_found": len(codes),
         "codes": [
@@ -150,12 +157,21 @@ PAGE = """<!doctype html><meta charset="utf-8">
 
 def render_page(snap) -> str:
     streak = snap["sources_down_streak"]
-    if streak == 0:
-        status, cls = "watching", "good"
-    elif streak < 3:
-        status, cls = f"sources failing ({streak} passes)", "warn"
-    else:
+    xstreak = snap.get("x_down_streak", 0)
+    if streak >= 3:
         status, cls = f"ALL SOURCES DOWN ({streak} passes)", "bad"
+    elif streak:
+        status, cls = f"sources failing ({streak} passes)", "warn"
+    elif xstreak >= 3:
+        # The blog keeps the watcher alive, but X is the fast source that
+        # actually catches capped drops - so this is a real degradation, not "ok".
+        status, cls = f"X TIER DOWN ({xstreak} passes) - slow feeds still polling", "bad"
+    elif xstreak:
+        status, cls = f"X failing ({xstreak} passes)", "warn"
+    else:
+        status, cls = "watching", "good"
+    if snap.get("x_cooldown_seconds"):
+        status += f" - X rate-limit cooldown {snap['x_cooldown_seconds']}s"
     if snap["last_error"]:
         status += f" - {snap['last_error']}"
         cls = "bad"

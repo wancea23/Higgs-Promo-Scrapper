@@ -2,7 +2,8 @@
 """
 Higgsfield promo-code watcher.
 
-Watches the official Higgsfield X accounts (via nitter RSS) and Reddit for
+Watches the official Higgsfield X accounts (via X's own syndication embed
+backend) plus the Higgsfield blog and a freebie forum for
 CREDIT promo codes as they drop, and pushes them to Telegram immediately.
 Built for the capped drops ("100 credits, only first 1,000") where being late
 means getting nothing.
@@ -24,16 +25,38 @@ REDEEM (from the Higgsfield UI)
     avatar, top right -> "Promotion Code" -> paste. Codes STACK, so apply every
     one you catch, consecutively.
 
-VERIFIED 2026-08-08
-    - https://nitter.net/higgsfield_ai/rss   OK, 20 items
-    - https://nitter.net/higgsfield/rss      OK, 20 items
-    - nitter SEARCH feeds                    DEAD (returns HTML, not XML)
-    - nitter.privacydev.net / nitter.1d4.us  DEAD (no DNS)
-    - reddit search.json                     403 from datacenter IPs; usually
-                                             fine from a home IP. Failure is
-                                             tolerated, never fatal.
-  nitter.net is therefore a single point of failure. That is why SOURCE HEALTH
-  is tracked and alerted on: a watcher that dies quietly is worse than none.
+VERIFIED 2026-08-29  (X source rewritten - nitter is gone, not down)
+    - syndication.twitter.com/srv/timeline-profile/screen-name/<acct>
+                                             OK, first-party, no key, no login
+    - https://higgsfield.ai/blog/rss.xml     OK, 197 items, posts daily
+    - https://onehack.st/c/free-give-away/6.rss  OK, 25 items
+    - nitter, ALL instances                  DEAD FOREVER. On 2026-08-24 X Corp
+                                             sent cease-and-desist letters
+                                             demanding permanent takedown of the
+                                             instances and the repo. nitter.net
+                                             now answers 410 to every feed and
+                                             status.d420.de reports {"hosts":[]}.
+                                             Do not go looking for a mirror.
+    - reddit search.json                     403 from datacenter IPs; tolerated,
+                                             never fatal.
+
+  BEHAVIOUR OF THE NEW X SOURCE - measured per account, 2026-08-29, because it
+  is NOT the same for both:
+    @higgsfield     20 entries, 8 of them within 3 days = a REAL recent
+                    timeline, equivalent to what nitter gave. It even returns
+                    both halves of a thread posted 1 second apart, so bursts
+                    are not lost on this account.
+    @higgsfield_ai  64 entries but only ONE recent: the true newest tweet
+                    (which `pageProps.latest_tweet_id` confirms), followed by a
+                    stale popularity bag reaching back to 2024. Every
+                    `sort_index` equals the request time, so it carries no
+                    ordering.
+  Hence `x_max_age_days`: the bag reshuffles, so an old tweet can arrive
+  "unseen" months later. Old items are recorded but never alert, which is what
+  stops a long-dead promo being announced as new.
+  SOURCE HEALTH is tracked and alerted on separately for the X tier, because the
+  slow feeds alone will otherwise keep the watcher looking healthy while its
+  primary, latency-critical source is dead.
 
 REAL CODE FORMATS this was built against (do not "simplify" the regex):
     100_CREDITS_ZLKIG4DX      <- starts with DIGITS
@@ -82,6 +105,17 @@ BROWSER_UA = (
 )
 # Reddit requires a descriptive UA and rate-limits generic ones harder.
 REDDIT_UA = "windows:higgsfield-promo-watcher:v1.0 (by /u/wancea23)"
+
+# Last seen x-rate-limit-remaining per account. Purely diagnostic - it goes into
+# the /health page so a 429 storm is visible as a budget problem rather than
+# looking like "X is down again".
+_X_BUDGET = {}
+
+# Epoch seconds until which syndication refuses us. The budget is only 30 per
+# ~15 min and a 429 costs a request while returning nothing, so once X tells us
+# the window is spent we sit out until its own x-rate-limit-reset rather than
+# hammering. Shared across accounts: the limit is per-IP, not per-account.
+_X_COOLDOWN = {"until": 0.0, "reason": ""}
 
 # Two alternatives, deliberately:
 #   1. a core token followed by at least one _ or - group  (100_CREDITS_ZLKIG4DX)
@@ -191,33 +225,161 @@ def strip_html(s: str) -> str:
 # --------------------------------------------------------------------------- #
 #  sources
 # --------------------------------------------------------------------------- #
-def source_nitter(instances, account):
-    """Yield items from an X account timeline. Tries each instance in order."""
-    last_err = None
-    for base in instances:
+def _syndication_items(account, max_age_days, timeout=25):
+    """Read an X timeline from X's OWN embed backend - no API key, no login.
+
+    This replaced nitter on 2026-08-29. Nitter is not "down", it is GONE: on
+    24 Aug 2026 X Corp sent cease-and-desist letters demanding permanent takedown
+    of the instances AND the repo, nitter.net now answers 410 for every feed, and
+    status.d420.de reports {"hosts": []} - zero live instances anywhere. So the
+    old `nitter_instances` escape hatch has nothing left to point at.
+
+    WHAT THIS ENDPOINT ACTUALLY GIVES YOU - measured per account, not assumed,
+    because the two accounts do NOT behave the same:
+      * @higgsfield returned 20 entries, 8 inside 3 days - a genuine recent
+        timeline, as good as nitter's, including BOTH tweets of a thread posted
+        one second apart. Bursts are not lost here.
+      * @higgsfield_ai returned 64 entries but only ONE recent one. The rest is
+        a stale popularity bag reaching back to 2024 (nothing at all between
+        Nov-2025 and Aug-2026). `pageProps.latest_tweet_id` does confirm that
+        single newest tweet, so the fresh end is trustworthy either way.
+      * every `sort_index` equals the REQUEST time, so it encodes no ordering.
+
+    Consequence handled here: because the bag reshuffles by popularity, a 2025
+    tweet can surface as "unseen" months later. `max_age_days` stops that from
+    firing an alert about a long-dead promo - old items are still returned (so
+    they get recorded as seen) but carry `stale=True`, and run_once skips those.
+
+    Rate limit is explicit and tight: x-rate-limit-limit: 30 per ~15 min window,
+    and Cache-Control: max-age=60 - so polling faster than 60s buys nothing.
+    Two accounts at 90s = 20 requests / 15 min, which fits under 30.
+    """
+    url = ("https://syndication.twitter.com/srv/timeline-profile/screen-name/"
+           + urllib.parse.quote(account))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://platform.twitter.com/",
+    })
+    now_t = time.time()
+    if now_t < _X_COOLDOWN["until"]:
+        raise RuntimeError(
+            "rate-limit cooldown, %ds left (%s)"
+            % (int(_X_COOLDOWN["until"] - now_t), _X_COOLDOWN["reason"]))
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+            remaining = resp.headers.get("x-rate-limit-remaining")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            # X hands us the exact reset epoch; trust it rather than guessing a
+            # backoff. +5s of slack so we do not wake one tick too early.
+            reset = exc.headers.get("x-rate-limit-reset")
+            try:
+                _X_COOLDOWN["until"] = float(reset) + 5
+            except (TypeError, ValueError):
+                _X_COOLDOWN["until"] = time.time() + 900
+            _X_COOLDOWN["reason"] = f"429 on @{account}"
+            _X_BUDGET[account] = 0
+        raise
+
+    m = re.search(
+        r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+        body, re.S)
+    if not m:
+        raise ValueError("no __NEXT_DATA__ (layout changed or challenge page)")
+    props = json.loads(m.group(1))["props"]["pageProps"]
+
+    now = datetime.now(timezone.utc)
+    items = []
+    for entry in props.get("timeline", {}).get("entries", []):
+        tweet = (entry.get("content") or {}).get("tweet")
+        if not tweet:
+            continue
+        tid = tweet.get("id_str") or tweet.get("id")
+        if not tid:
+            continue
+        text = tweet.get("full_text") or tweet.get("text") or ""
+        # Expand t.co links: a code can sit in the display URL, and the shortener
+        # hides it. Cheap, and it also makes the Telegram alert readable.
+        for u in (tweet.get("entities", {}) or {}).get("urls", []) or []:
+            if u.get("url") and u.get("expanded_url"):
+                text = text.replace(u["url"], u["expanded_url"])
+        created = tweet.get("created_at") or ""
+        stale = False
+        if created:
+            try:
+                when = datetime.strptime(created, "%a %b %d %H:%M:%S %z %Y")
+                stale = (now - when).days > max_age_days
+            except ValueError:
+                pass
+        screen = (tweet.get("user") or {}).get("screen_name") or account
+        # `permalink` is a site-relative path ("/higgsfield_ai/status/123"), not a
+        # full URL, so it needs the host. Falling back to a hand-built link keeps
+        # the alert clickable if that field ever disappears.
+        permalink = tweet.get("permalink") or ""
+        if permalink.startswith("/"):
+            url = "https://x.com" + permalink
+        elif permalink.startswith("http"):
+            url = permalink
+        else:
+            url = f"https://x.com/{screen}/status/{tid}"
+        items.append({
+            "key": f"x:{account}:{tid}",
+            "source": f"X/@{account}",
+            "text": strip_html(text),
+            "url": url,
+            "ts": created,
+            "official": True,
+            "stale": stale,
+        })
+    if remaining is not None:
+        try:
+            _X_BUDGET[account] = int(remaining)
+        except ValueError:
+            pass
+    _X_COOLDOWN["until"] = 0.0
+    return items
+
+
+def source_x(account, max_age_days=3, instances=None):
+    """X timeline: syndication first, then any nitter instances still configured.
+
+    `instances` is kept only so a future mirror can be dropped into config
+    without a code change. It defaults to empty because nothing survives.
+    """
+    errors = []
+    try:
+        return _syndication_items(account, max_age_days), None
+    except Exception as exc:                    # noqa: BLE001
+        errors.append(f"syndication: {type(exc).__name__}: {exc}")
+
+    for base in (instances or []):
         url = f"{base.rstrip('/')}/{account}/rss"
         try:
-            raw = fetch(url)
-            root = ET.fromstring(raw)          # ParseError => HTML error page
+            root = ET.fromstring(fetch(url))    # ParseError => HTML error page
             items = []
             for it in root.findall(".//item"):
                 title = strip_html(it.findtext("title") or "")
                 desc = strip_html(it.findtext("description") or "")
                 link = (it.findtext("link") or "").strip()
                 guid = (it.findtext("guid") or link or title)[:300]
-                pub = (it.findtext("pubDate") or "").strip()
                 items.append({
                     "key": f"x:{account}:{guid}",
                     "source": f"X/@{account}",
                     "text": title if len(title) >= len(desc) else desc,
                     "url": link or f"https://x.com/{account}",
-                    "ts": pub,
+                    "ts": (it.findtext("pubDate") or "").strip(),
                     "official": True,
+                    "stale": False,
                 })
             return items, None
-        except Exception as exc:                # noqa: BLE001 - any failure => next
-            last_err = f"{type(exc).__name__}: {exc}"
-    return [], last_err
+        except Exception as exc:                # noqa: BLE001
+            errors.append(f"{base}: {type(exc).__name__}: {exc}")
+    return [], "; ".join(errors)
+
 
 
 def source_rss(name, url, code_only=True, require_terms=None):
@@ -482,18 +644,31 @@ def _due(key, interval):
 
 
 def collect(cfg):
-    """Gather items from due sources. Returns (items, errors, ok, attempted)."""
+    """Gather items from due sources.
+
+    Returns (items, errors, ok, attempted, fast_ok, fast_attempted). The fast
+    counts cover only the X accounts, which are polled every tick; the slow
+    feeds are `_due()`-gated and are simply absent from most ticks. Reporting
+    them separately is what lets run_once() say "the X tier is down" instead of
+    the false "ALL SOURCES DOWN" it used to send while the blog was healthy.
+    """
     items, errors, ok, attempted = [], [], 0, 0
-    instances = cfg.get("nitter_instances") or ["https://nitter.net"]
+    # No default any more: nitter is gone (X Corp C&D, 2026-08-24) and there is
+    # no mirror to fall back to. Empty list = syndication only.
+    instances = cfg.get("nitter_instances") or []
     slow = int(cfg.get("slow_source_seconds", 900))
+    max_age = int(cfg.get("x_max_age_days", 3))
+    fast_ok = fast_attempted = 0
 
     for account in cfg.get("x_accounts", []):
         attempted += 1
-        got, err = source_nitter(instances, account)
+        fast_attempted += 1
+        got, err = source_x(account, max_age, instances)
         if err and not got:
             errors.append(f"X/@{account}: {err}")
         else:
             ok += 1
+            fast_ok += 1
             items.extend(got)
 
     for feed in cfg.get("rss_feeds", []):
@@ -522,7 +697,7 @@ def collect(cfg):
                 items.extend(got)
             time.sleep(2)                       # be polite
 
-    return items, errors, ok, attempted
+    return items, errors, ok, attempted, fast_ok, fast_attempted
 
 
 def run_once(cfg, db, backfill=False, verbose=True):
@@ -530,7 +705,7 @@ def run_once(cfg, db, backfill=False, verbose=True):
     keywords = cfg.get("keywords", [])
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    items, errors, ok_sources, attempted = collect(cfg)
+    items, errors, ok_sources, attempted, fast_ok, fast_attempted = collect(cfg)
     if verbose:
         print(f"[{now}] sources ok={ok_sources}/{attempted} "
               f"failed={len(errors)} items={len(items)}")
@@ -538,20 +713,59 @@ def run_once(cfg, db, backfill=False, verbose=True):
             print(f"  ! {e}")
 
     # ---- source health: never fail silently -------------------------------- #
-    # `attempted > 0` matters: with per-source intervals, a tick where every slow
-    # feed is skipped must not read as "all sources down".
-    if ok_sources == 0 and attempted > 0:
+    # Two DIFFERENT failures, reported differently on purpose. The old code had a
+    # single counter and a single message, so a dead X tier alerted "ALL SOURCES
+    # DOWN" while the blog feed was perfectly healthy - which is exactly the state
+    # nitter's takedown produced (down_streak 8 with last_ok only 14 min old). An
+    # alert that overstates the damage is an alert you learn to ignore.
+    #
+    # Both counters are also gated on something actually having been ATTEMPTED:
+    # with per-source intervals, a tick that skipped a feed must not read as that
+    # feed failing.
+    limit = int(cfg.get("alert_on_sources_down", 3))
+    slow_attempted = attempted - fast_attempted
+    slow_ok = ok_sources - fast_ok
+
+    # "ALL SOURCES DOWN" must mean ALL OF THEM, so it requires that a SLOW feed
+    # was actually attempted this pass and also failed. Without that guard the
+    # X accounts alone decide it: they are polled every tick while the slow feeds
+    # are 900s-gated, so on most ticks `attempted` IS just the two X accounts and
+    # a dead X tier reads as the whole watcher being down. That is the false
+    # alarm this change exists to kill - it was still firing after the first
+    # attempt at the fix, which is why the counters are split explicitly here.
+    if ok_sources == 0 and slow_attempted > 0:
         streak = int(health_get(db, "down_streak", "0")) + 1
         health_set(db, "down_streak", streak)
-        limit = int(cfg.get("alert_on_sources_down", 3))
         if streak == limit and not backfill:
             send_telegram(cfg, "⚠️ <b>promo-watcher: ALL SOURCES DOWN</b>\n\n"
                                + esc("\n".join(errors)[:900])
-                               + "\n\nnitter.net is the only working X mirror - if it "
-                                 "died for good the watcher needs a new source.")
+                               + "\n\nEvery attempted source failed - that is the whole "
+                                 "watcher, not one feed. Check the service is reachable.")
         return 0
-    health_set(db, "down_streak", 0)
-    health_set(db, "last_ok", now)
+    if slow_ok > 0:
+        # Only a slow feed answering proves the watcher as a whole is alive.
+        health_set(db, "down_streak", 0)
+    if ok_sources > 0:
+        health_set(db, "last_ok", now)
+
+    # The X tier alone being dead is the case that used to hide: the slow feeds
+    # keep the watcher reading "ok" while its PRIMARY, latency-critical source is
+    # gone. That is precisely what nitter's takedown did, and nothing said so.
+    if fast_attempted and fast_ok == 0:
+        fstreak = int(health_get(db, "x_down_streak", "0")) + 1
+        health_set(db, "x_down_streak", fstreak)
+        if fstreak == limit and not backfill:
+            send_telegram(cfg, "⚠️ <b>promo-watcher: X TIER DOWN</b>\n\n"
+                               + esc("\n".join(e for e in errors
+                                                if e.startswith("X/"))[:900])
+                               + "\n\nThe blog and forum feeds are still being polled, but "
+                                 "the X accounts are the fast source that catches capped "
+                                 "drops. Nitter was taken down by X Corp on 2026-08-24 and "
+                                 "is not coming back; this now reads X's own syndication "
+                                 "endpoint. Repeated 429s mean the 30-per-15min budget is "
+                                 "spent, not that the source died.")
+    else:
+        health_set(db, "x_down_streak", 0)
 
     new_codes = 0
     for item in items:
@@ -561,6 +775,14 @@ def run_once(cfg, db, backfill=False, verbose=True):
             continue
         db.execute("INSERT OR IGNORE INTO seen_items (key,source,url,ts) VALUES (?,?,?,?)",
                    (item["key"], item["source"], item.get("url", ""), now))
+
+        # X's syndication timeline mixes the genuine newest tweet with a bag of
+        # OLD popular ones, and that bag reshuffles. A 2025 tweet can therefore
+        # arrive "unseen" today. It is recorded above (so it never arrives twice)
+        # but it must not alert: announcing a promo that closed months ago is the
+        # fastest way to make these notifications worthless.
+        if item.get("stale"):
+            continue
 
         text = item.get("text") or ""
         kw = has_keyword(text, keywords)
