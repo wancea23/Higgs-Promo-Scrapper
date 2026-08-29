@@ -16,7 +16,9 @@ services:
       # so latency after the post is what decides whether you get anything.
       # Everything that is not an X account uses slow_source_seconds (900) in
       # config.json instead, so lowering this does not hammer the other feeds.
-      # Do not go below 60 - nitter.net is one free volunteer mirror.
+      # Do not go below 60 - X's syndication responses carry Cache-Control
+      # max-age=60, so a faster poll returns identical cached bytes while
+      # spending part of a 30-per-15-minute budget.
       - key: PROMO_POLL_SECONDS
         value: "90"
 
@@ -33,7 +35,12 @@ services:
       - key: PROMO_REDDIT_SECRET
         sync: false
 
-      # Comma-separated. nitter.net was the ONLY live mirror on 2026-08-08 -
-      # add more here as they appear; no redeploy of code needed.
+      # Comma-separated nitter mirrors, tried ONLY after X's own syndication
+      # endpoint. Deliberately EMPTY since 2026-08-29: X Corp sent cease-and-
+      # desist letters on 2026-08-24 demanding permanent takedown of Nitter's
+      # instances and its repo. Every feed answers 410 and status.d420.de now
+      # reports {"hosts":[]} - there is nothing to point this at.
+      # DO NOT restore "https://nitter.net" here: this env var OVERRIDES
+      # config.json, so putting a dead mirror back would undo the fix.
       - key: PROMO_NITTER_INSTANCES
-        value: "https://nitter.net"
+        value: ""
