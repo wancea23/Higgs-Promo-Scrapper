@@ -1,3 +1,16 @@
+# ⚠️ IF A PUSH DOES NOT DEPLOY, IT IS ALMOST CERTAINLY *NOT* THE AUTO-DEPLOY SETTING.
+# Diagnosed 2026-08-30 after four pushes were silently never deployed and three
+# sessions blamed "Auto-Deploy is off". Render's own Settings page read
+# "Auto-Deploy: On Commit" the whole time, and it was telling the truth.
+#
+# The real cause: Render's GITHUB APP was installed with "Only select
+# repositories", and this repo was not one of them (it had ASP-Scrapper and
+# Trip-Scrapper only). GitHub therefore never notified Render of any push, so
+# Render had nothing to react to - and nothing anywhere reports this as an error.
+#
+# Fix / check: github.com/settings/installations -> Render -> Repository access
+# must list Higgs-Promo-Scrapper. The repo has no classic webhook and does not
+# need one; the App is the delivery mechanism.
 services:
   - type: web
     name: promo-watcher
