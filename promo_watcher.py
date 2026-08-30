@@ -225,6 +225,262 @@ def strip_html(s: str) -> str:
 # --------------------------------------------------------------------------- #
 #  sources
 # --------------------------------------------------------------------------- #
+class XThrottled(RuntimeError):
+    """X refused us over BUDGET, not because the source broke.
+
+    Deliberately distinct from every other failure: a 429 cooldown is a
+    self-healing condition the watcher CHOSE to sit out, and paging "X TIER DOWN"
+    every time it happens is exactly how an alert channel gets muted. run_once()
+    keys off this type to leave x_down_streak alone.
+    """
+
+
+# The public web-app bearer. Not a secret and never was - it is a constant inside
+# x.com's own JavaScript bundle, identical for every anonymous visitor. It reads
+# nothing on its own; it only works once paired with a guest token.
+X_WEB_BEARER = ("Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xn"
+                "Zz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")
+
+_X_GUEST = {"token": "", "minted": 0.0}
+_X_UID = {}        # screen_name -> rest_id. A user id never changes; cache forever.
+_X_QID_OK = {}     # operation -> the query id that last answered
+
+# X rotates GraphQL query ids without notice and answers a retired one with
+# {"message":"Query not found"} rather than anything descriptive, so carry several
+# and remember which one worked. All verified against @higgsfield on 2026-08-30.
+# If every one 404s, that is the signal to re-read them out of a current x.com
+# bundle - it is NOT a sign the account died.
+_X_QUERY_IDS = {
+    "UserByScreenName": ["sLVLhk0bGj3MVFEKTdax1w", "G3KGOASz96M-Qu0nwmGXNg",
+                         "qW5u-DAuXpMEG0zA1F7UGQ"],
+    "UserTweets": ["V7H0Ap3_Hh2FyS75OCDO3Q", "HuTx74BxAnezK1gWvYY7zg",
+                   "E3opETHurmVJflFsUBVuUQ"],
+}
+
+
+def _x_guest_token(force=False, timeout=20):
+    """Mint (and cache) an anonymous guest token.
+
+    THIS IS THE WHOLE REASON THE GRAPHQL PATH BEATS SYNDICATION. The budget here
+    is 50 requests per window PER TOKEN, and a fresh token costs one request and
+    resets it - so the ceiling is ours to raise.
+
+    Syndication's 30-per-15min is NOT ours to spend. Measured 2026-08-30: a
+    first-ever request from a clean home IP came back x-rate-limit-remaining: 0
+    on both accounts, with the same reset epoch, and a cookie jar made no
+    difference. Since nitter was killed on 24 Aug every ex-nitter scraper
+    migrated onto that one endpoint and it is saturated by strangers. Polling
+    politely cannot fix a bucket we do not own - which is why demoting it below
+    this reader was the only real fix.
+    """
+    if not force and _X_GUEST["token"] and time.time() - _X_GUEST["minted"] < 7200:
+        return _X_GUEST["token"]
+    req = urllib.request.Request(
+        "https://api.twitter.com/1.1/guest/activate.json", data=b"",
+        headers={"Authorization": X_WEB_BEARER, "User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        _X_GUEST["token"] = json.loads(resp.read())["guest_token"]
+    _X_GUEST["minted"] = time.time()
+    return _X_GUEST["token"]
+
+
+def _x_gql(op, variables, timeout=25, _fresh=True):
+    """One GraphQL read as an anonymous guest.
+
+    Handles the four ways this call rots, because nobody is watching it:
+      * 404 "Query not found"         -> query id rotated; try the next one.
+      * 400 "features cannot be null" -> X added a required feature flag. It names
+        them in the error, so switch those on and retry, instead of pinning a flag
+        list that silently goes stale.
+      * 401/403                       -> guest token expired; re-mint, retry once.
+      * 429                           -> budget spent on THIS token. A fresh token
+        is a fresh budget, so re-mint and retry once before declaring a throttle.
+    """
+    feats, tried = {}, []
+    qids = _X_QUERY_IDS[op]
+    if _X_QID_OK.get(op):
+        qids = [_X_QID_OK[op]] + [q for q in qids if q != _X_QID_OK[op]]
+
+    for qid in qids:
+        for _ in range(10):                     # bounded feature negotiation
+            url = (f"https://api.twitter.com/graphql/{qid}/{op}"
+                   "?variables=" + urllib.parse.quote(json.dumps(variables))
+                   + "&features=" + urllib.parse.quote(json.dumps(feats)))
+            req = urllib.request.Request(url, headers={
+                "Authorization": X_WEB_BEARER,
+                "User-Agent": BROWSER_UA,
+                "x-guest-token": _x_guest_token(),
+                "Accept": "application/json",
+            })
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    remaining = resp.headers.get("x-rate-limit-remaining")
+                    if remaining is not None:
+                        try:
+                            _X_BUDGET["graphql"] = int(remaining)
+                        except ValueError:
+                            pass
+                    _X_QID_OK[op] = qid
+                    return json.loads(resp.read())
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")
+                if exc.code == 400:
+                    missing = re.search(r"features cannot be null: ([^\"]+)", body)
+                    if missing:
+                        for f in re.split(r",\s*", missing.group(1)):
+                            if f.strip():
+                                feats[f.strip()] = True
+                        continue
+                if exc.code in (401, 403) and _fresh:
+                    _x_guest_token(force=True)
+                    return _x_gql(op, variables, timeout, _fresh=False)
+                if exc.code == 429:
+                    _X_BUDGET["graphql"] = 0
+                    if _fresh:
+                        _x_guest_token(force=True)
+                        return _x_gql(op, variables, timeout, _fresh=False)
+                    raise XThrottled(
+                        "graphql 429 even on a freshly minted guest token")
+                tried.append(f"{qid}->{exc.code}")
+                break
+    raise RuntimeError(f"{op}: every query id failed ({', '.join(tried) or 'none'})")
+
+
+def _x_user_id(account, timeout=25):
+    """rest_id for a screen name. Cached: it costs a request and never changes."""
+    if account in _X_UID:
+        return _X_UID[account]
+    data = _x_gql("UserByScreenName",
+                  {"screen_name": account, "withSafetyModeUserFields": True},
+                  timeout)
+    result = (((data.get("data") or {}).get("user") or {}).get("result") or {})
+    uid = result.get("rest_id")
+    if not uid:
+        raise ValueError(f"no rest_id for @{account} (renamed or suspended?)")
+    _X_UID[account] = uid
+    return uid
+
+
+def _x_walk_results(payload):
+    """Yield every tweet result object in a UserTweets payload.
+
+    Walks ENTRIES rather than the raw JSON so cursors and promoted slots are
+    skipped, and handles both shapes: plain `tweet-<id>` entries, and
+    `profile-conversation-*` modules whose tweets hang off `content.items[]`.
+    Threads land in those modules - and a thread is exactly where a drop
+    announcement continues ("code in the next tweet"), so skipping them is not
+    acceptable. Verified: the 2026-08-28 21:22 pair, posted one second apart,
+    both come back.
+    """
+    root = (((payload.get("data") or {}).get("user") or {}).get("result") or {})
+    tl = (root.get("timeline_v2") or root.get("timeline") or {}).get("timeline") or {}
+    entries = []
+    for ins in tl.get("instructions", []) or []:
+        entries.extend(ins.get("entries") or [])
+        if ins.get("entry"):                    # TimelinePinEntry
+            entries.append(ins["entry"])
+
+    for entry in entries:
+        content = entry.get("content") or {}
+        buckets = []
+        if content.get("itemContent"):
+            buckets.append(content["itemContent"])
+        for sub in content.get("items") or []:
+            item = (sub.get("item") or {}).get("itemContent")
+            if item:
+                buckets.append(item)
+        for item in buckets:
+            result = (item.get("tweet_results") or {}).get("result")
+            if not result:
+                continue
+            # TweetWithVisibilityResults wraps the real tweet one level deeper.
+            yield result.get("tweet", result)
+
+
+def _x_result_to_item(result, account, max_age_days, now):
+    legacy = result.get("legacy") or {}
+    tid = result.get("rest_id") or legacy.get("id_str")
+    if not tid:
+        return None
+
+    # A post over 280 chars keeps its TAIL in note_tweet and leaves full_text
+    # truncated. A code sitting past the cut would simply not exist as far as the
+    # detector is concerned, so prefer the note text whenever it is present.
+    text = legacy.get("full_text") or ""
+    note = (((result.get("note_tweet") or {}).get("note_tweet_results") or {})
+            .get("result") or {})
+    if note.get("text"):
+        text = note["text"]
+
+    # Expand t.co links: a code can sit in the display URL and the shortener
+    # hides it. Cheap, and it makes the Telegram alert readable too.
+    ents = note.get("entity_set") or legacy.get("entities") or {}
+    for u in ents.get("urls") or []:
+        if u.get("url") and u.get("expanded_url"):
+            text = text.replace(u["url"], u["expanded_url"])
+
+    stale = False
+    created = legacy.get("created_at") or ""
+    if created:
+        try:
+            when = datetime.strptime(created, "%a %b %d %H:%M:%S %z %Y")
+            stale = (now - when).days > max_age_days
+        except ValueError:
+            pass
+
+    core = ((result.get("core") or {}).get("user_results") or {}).get("result") or {}
+    screen = ((core.get("legacy") or {}).get("screen_name")
+              or (core.get("core") or {}).get("screen_name") or account)
+
+    return {
+        # Same key shape as the syndication reader ON PURPOSE: the two paths must
+        # dedupe against each other, or the first failover would re-alert the
+        # entire timeline.
+        "key": f"x:{account}:{tid}",
+        "source": f"X/@{account}",
+        "text": strip_html(text),
+        "url": f"https://x.com/{screen}/status/{tid}",
+        "ts": created,
+        "official": True,
+        "stale": stale,
+    }
+
+
+def _graphql_items(account, max_age_days, timeout=25):
+    """PRIMARY X reader since 2026-08-30: x.com's own GraphQL, read as a guest.
+
+    This is the same data the website itself renders, so it is strictly better
+    than the embed backend it replaced: the real timeline (not a popularity bag),
+    untruncated text, genuine thread entries - and a budget that can be reset by
+    minting a new token rather than one shared with every scraper on the internet.
+
+    Costs 1 request per account per poll, plus one per account per boot to resolve
+    the screen name to an id. At the 90s poll that is ~18 per 15 min against a
+    per-token 50.
+    """
+    payload = _x_gql("UserTweets", {
+        "userId": _x_user_id(account, timeout),
+        "count": 40,
+        "includePromotedContent": False,
+        "withQuickPromoteEligibilityTweetFields": False,
+        "withVoice": False,
+        "withV2Timeline": True,
+    }, timeout)
+
+    now = datetime.now(timezone.utc)
+    items, seen_ids = [], set()
+    for result in _x_walk_results(payload):
+        item = _x_result_to_item(result, account, max_age_days, now)
+        if item and item["key"] not in seen_ids:
+            seen_ids.add(item["key"])
+            items.append(item)
+    if not items:
+        # An empty timeline is never legitimate for an account that posts daily:
+        # it means the schema moved under us. Fail loudly so the fallback runs.
+        raise ValueError(f"UserTweets returned no tweets for @{account}")
+    return items
+
+
 def _syndication_items(account, max_age_days, timeout=25):
     """Read an X timeline from X's OWN embed backend - no API key, no login.
 
@@ -264,7 +520,7 @@ def _syndication_items(account, max_age_days, timeout=25):
     })
     now_t = time.time()
     if now_t < _X_COOLDOWN["until"]:
-        raise RuntimeError(
+        raise XThrottled(
             "rate-limit cooldown, %ds left (%s)"
             % (int(_X_COOLDOWN["until"] - now_t), _X_COOLDOWN["reason"]))
 
@@ -283,6 +539,11 @@ def _syndication_items(account, max_age_days, timeout=25):
                 _X_COOLDOWN["until"] = time.time() + 900
             _X_COOLDOWN["reason"] = f"429 on @{account}"
             _X_BUDGET[account] = 0
+            raise XThrottled(
+                "syndication 429 on @%s, parked %ds - that budget is shared with "
+                "every other ex-nitter scraper, not ours alone"
+                % (account, max(0, int(_X_COOLDOWN["until"] - time.time())))
+            ) from exc
         raise
 
     m = re.search(
@@ -345,16 +606,30 @@ def _syndication_items(account, max_age_days, timeout=25):
 
 
 def source_x(account, max_age_days=3, instances=None):
-    """X timeline: syndication first, then any nitter instances still configured.
+    """X timeline, tried in order of how much of the budget we actually control.
 
-    `instances` is kept only so a future mirror can be dropped into config
-    without a code change. It defaults to empty because nothing survives.
+    1. GraphQL as a guest - 50 per window PER TOKEN, and tokens are mintable, so
+       a wall here is one we can walk around.
+    2. syndication embed  - kept as a fallback, but its 30-per-15min is shared
+       with every other ex-nitter scraper and is usually already spent by them.
+    3. nitter instances   - dead since the X Corp C&D of 2026-08-24. `instances`
+       survives only so a future mirror drops into config without a code change.
+
+    Returns (items, error, throttled). `throttled` means every attempt failed on
+    a RATE LIMIT rather than a breakage - the caller uses it to keep an expected,
+    self-healing cooldown from firing the "X TIER DOWN" alert.
     """
-    errors = []
-    try:
-        return _syndication_items(account, max_age_days), None
-    except Exception as exc:                    # noqa: BLE001
-        errors.append(f"syndication: {type(exc).__name__}: {exc}")
+    errors, throttled = [], True
+
+    for name, reader in (("graphql", _graphql_items),
+                         ("syndication", _syndication_items)):
+        try:
+            return reader(account, max_age_days), None, False
+        except XThrottled as exc:
+            errors.append(f"{name}: {exc}")
+        except Exception as exc:                # noqa: BLE001
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            throttled = False
 
     for base in (instances or []):
         url = f"{base.rstrip('/')}/{account}/rss"
@@ -375,10 +650,11 @@ def source_x(account, max_age_days=3, instances=None):
                     "official": True,
                     "stale": False,
                 })
-            return items, None
+            return items, None, False
         except Exception as exc:                # noqa: BLE001
             errors.append(f"{base}: {type(exc).__name__}: {exc}")
-    return [], "; ".join(errors)
+            throttled = False
+    return [], "; ".join(errors), throttled
 
 
 
@@ -646,13 +922,16 @@ def _due(key, interval):
 def collect(cfg):
     """Gather items from due sources.
 
-    Returns (items, errors, ok, attempted, fast_ok, fast_attempted). The fast
-    counts cover only the X accounts, which are polled every tick; the slow
-    feeds are `_due()`-gated and are simply absent from most ticks. Reporting
-    them separately is what lets run_once() say "the X tier is down" instead of
-    the false "ALL SOURCES DOWN" it used to send while the blog was healthy.
+    Returns (items, errors, ok, attempted, fast_ok, fast_attempted,
+    fast_throttled). The fast counts cover only the X accounts, which are polled
+    every tick; the slow feeds are `_due()`-gated and are simply absent from most
+    ticks. Reporting them separately is what lets run_once() say "the X tier is
+    down" instead of the false "ALL SOURCES DOWN" it used to send while the blog
+    was healthy - and `fast_throttled` splits that once more, so a 429 cooldown
+    (expected, self-healing) does not read as an outage either.
     """
     items, errors, ok, attempted = [], [], 0, 0
+    fast_throttled = 0
     # No default any more: nitter is gone (X Corp C&D, 2026-08-24) and there is
     # no mirror to fall back to. Empty list = syndication only.
     instances = cfg.get("nitter_instances") or []
@@ -663,9 +942,11 @@ def collect(cfg):
     for account in cfg.get("x_accounts", []):
         attempted += 1
         fast_attempted += 1
-        got, err = source_x(account, max_age, instances)
+        got, err, throttled = source_x(account, max_age, instances)
         if err and not got:
             errors.append(f"X/@{account}: {err}")
+            if throttled:
+                fast_throttled += 1
         else:
             ok += 1
             fast_ok += 1
@@ -697,7 +978,7 @@ def collect(cfg):
                 items.extend(got)
             time.sleep(2)                       # be polite
 
-    return items, errors, ok, attempted, fast_ok, fast_attempted
+    return items, errors, ok, attempted, fast_ok, fast_attempted, fast_throttled
 
 
 def run_once(cfg, db, backfill=False, verbose=True):
@@ -705,7 +986,8 @@ def run_once(cfg, db, backfill=False, verbose=True):
     keywords = cfg.get("keywords", [])
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    items, errors, ok_sources, attempted, fast_ok, fast_attempted = collect(cfg)
+    (items, errors, ok_sources, attempted, fast_ok, fast_attempted,
+     fast_throttled) = collect(cfg)
     if verbose:
         print(f"[{now}] sources ok={ok_sources}/{attempted} "
               f"failed={len(errors)} items={len(items)}")
@@ -751,7 +1033,16 @@ def run_once(cfg, db, backfill=False, verbose=True):
     # The X tier alone being dead is the case that used to hide: the slow feeds
     # keep the watcher reading "ok" while its PRIMARY, latency-critical source is
     # gone. That is precisely what nitter's takedown did, and nothing said so.
-    if fast_attempted and fast_ok == 0:
+    # A RATE LIMIT IS NOT AN OUTAGE. When every X account failed purely because
+    # we are parked on a 429, the source is fine, the watcher decided to wait,
+    # and it will recover by itself - so the streak is left exactly where it was:
+    # not advanced (this is not evidence of breakage) and not reset (nothing was
+    # actually read). Sending "X TIER DOWN" for this is what trained the user to
+    # ignore the channel; the state is visible in /health instead.
+    if fast_attempted and fast_ok == 0 and fast_throttled == fast_attempted:
+        health_set(db, "x_throttled", "1")
+    elif fast_attempted and fast_ok == 0:
+        health_set(db, "x_throttled", "0")
         fstreak = int(health_get(db, "x_down_streak", "0")) + 1
         health_set(db, "x_down_streak", fstreak)
         if fstreak == limit and not backfill:
@@ -760,12 +1051,15 @@ def run_once(cfg, db, backfill=False, verbose=True):
                                                 if e.startswith("X/"))[:900])
                                + "\n\nThe blog and forum feeds are still being polled, but "
                                  "the X accounts are the fast source that catches capped "
-                                 "drops. Nitter was taken down by X Corp on 2026-08-24 and "
-                                 "is not coming back; this now reads X's own syndication "
-                                 "endpoint. Repeated 429s mean the 30-per-15min budget is "
-                                 "spent, not that the source died.")
+                                 "drops. This is NOT a rate limit - those are reported as "
+                                 "throttled in /health and never alert. X is read via "
+                                 "x.com GraphQL as a guest, with the syndication embed as "
+                                 "fallback; both failing for non-budget reasons usually "
+                                 "means the GraphQL query ids were rotated and need "
+                                 "re-reading from a current x.com bundle.")
     else:
         health_set(db, "x_down_streak", 0)
+        health_set(db, "x_throttled", "0")
 
     new_codes = 0
     for item in items:

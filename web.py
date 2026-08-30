@@ -112,6 +112,12 @@ def _snapshot() -> dict:
         # means "budget spent", which is NOT the same as "source down".
         "x_rate_budget": dict(pw._X_BUDGET),
         "x_cooldown_seconds": max(0, int(pw._X_COOLDOWN["until"] - time.time())),
+        # Throttled != down. Being parked on a 429 is an expected, self-healing
+        # state, so it is reported here and deliberately never alerted.
+        "x_throttled": pw.health_get(db, "x_throttled", "0") == "1",
+        "x_reader": "graphql" if pw._X_QID_OK.get("UserTweets") else "syndication",
+        "x_guest_token_age": (int(time.time() - pw._X_GUEST["minted"])
+                              if pw._X_GUEST["minted"] else None),
         "items_seen": pw.seen_count(db),
         "codes_found": len(codes),
         "codes": [
@@ -162,6 +168,9 @@ def render_page(snap) -> str:
         status, cls = f"ALL SOURCES DOWN ({streak} passes)", "bad"
     elif streak:
         status, cls = f"sources failing ({streak} passes)", "warn"
+    elif snap.get("x_throttled"):
+        # Not "down": the reader hit a rate limit and parked on purpose.
+        status, cls = "X rate-limited - parked until the window resets", "warn"
     elif xstreak >= 3:
         # The blog keeps the watcher alive, but X is the fast source that
         # actually catches capped drops - so this is a real degradation, not "ok".

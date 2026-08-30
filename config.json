@@ -13,7 +13,7 @@
   "_slow": "Everything that is not an X account polls on this interval instead. The blog posts 2-3 times a day and the forums less, so hitting them every 90s would be pure load.",
   "slow_source_seconds": 900,
 
-  "_x_source": "X is now read from X's OWN embed backend (syndication.twitter.com/srv/timeline-profile), no API key and no login. Budget is x-rate-limit-limit: 30 per ~15 min and responses carry Cache-Control: max-age=60, so 2 accounts at 90s = 20 req/15min fits and polling faster buys nothing.",
+  "_x_source": "X is read from x.com's OWN GraphQL as an anonymous guest (guest token + the public web bearer, no API key, no login), with the syndication embed kept only as a fallback. THE EMBED WAS DEMOTED ON 2026-08-30 AND MUST NOT BE PROMOTED BACK: its 30-per-15min budget is not per-client, and a first-ever request from a clean IP already returned x-rate-limit-remaining 0 on both accounts - since nitter died on 24 Aug every ex-nitter scraper shares that one bucket. GraphQL is 50 per window PER GUEST TOKEN and a fresh token resets it, so the ceiling is ours to raise.",
 
   "_x_max_age_days": "That endpoint returns the true newest tweet PLUS a bag of old popular ones that reshuffles, so a 2025 tweet can resurface as unseen. Items older than this are recorded but never alert. Do not raise it much: the codes are capped drops, a 4-day-old one is already spent.",
   "x_max_age_days": 3,
